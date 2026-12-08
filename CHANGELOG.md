@@ -3,6 +3,14 @@
 このファイルには、tsuzuri の公開したバージョンごとの変更を記述します。
 番号はセマンティック バージョニングに従います（記録の形を互換の無い形で変更したら1つ目、機能を追加したら2つ目、修正だけなら3つ目を上げます）。
 
+## [1.2.0] - 2026-12-08
+
+閲覧アプリのオフライン表示対応、`show --last N` の追加と執筆手順の省コンテキスト化、Windows 環境でのテスト修正を行いました（Issue #6・#7・#8）。
+
+- 閲覧アプリのオフライン対応とフォント整理（#6）: `app/server.py` に `--offline` オプション（および環境変数 `TSUZURI_OFFLINE=1`）を追加し、`/fonts.css` の出し分けと CSP の厳格化により外部リクエストなしでシステムフォント表示できるようにしました。オンライン時の読み込みも実使用中の `IBM Plex Sans JP` のみに絞り、日本語システムフォントのフォールバックを強化しました
+- `show --last N` の追加と手順更新（#7）: `skills/tsuzuri/scripts/tsuzuri.py` の `show` に、末尾から指定件数の文（間のブロックを含む）だけを出力する `--last N`（1 以上）を追加しました。同一条件の A/B 比較（実測詳細は Issue #7 を参照）で出力文字数の大幅削減（約 65.8%）と品質維持を確認したうえで、`SKILL.md` の通常の末尾追記を `show --last 3` へ更新し、`memo --after` や修正・分割・統合（`references/revise.md`）では `--last` を付けない運用を明記しました
+- Windows 環境でのテスト修正（#8）: `skills/tsuzuri/tests/test_tsuzuri.py`・`app/sample/make_sample.py`・`skills/tsuzuri/scripts/tsuzuri.py`・`app/tests/test_server.py` について、サブプロセスの標準入出力 UTF-8 固定、Windows での親ディレクトリ `fsync` 期待値分岐、`os.mkfifo`・`USERPROFILE`・非管理者環境のシンボリックリンク特権不足（`WinError 1314`）への対応を行いました
+
 ## [1.1.2] - 2026-11-28
 
 `SKILL.md` の用途別セクションと重複していた語彙説明を `references/` へ分離し、再添付や単発読み込みの上限を下回るサイズに収めました（Issue #5 第 1 段階）。

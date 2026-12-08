@@ -31,6 +31,17 @@ def without_at(entries):
     return [{k: v for k, v in entry.items() if k != "at"} for entry in entries]
 
 
+def _try_symlink(link: Path, target: Path) -> bool:
+    """シンボリックリンクを作成する。Windows で特権不足（WinError 1314）のときだけ False を返す。"""
+    try:
+        os.symlink(target, link)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            return False
+        raise
+    return True
+
+
 class TsuzuriTests(unittest.TestCase):
     """一時フォルダで CLI の入出力と保存結果を確かめる。"""
 
@@ -45,6 +56,8 @@ class TsuzuriTests(unittest.TestCase):
         self.env["GIT_CONFIG_NOSYSTEM"] = "1"
         self.env["GIT_CONFIG_GLOBAL"] = os.devnull
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # 子プロセスの標準入出力を UTF-8 に固定し、Windows の cp932 と PYTHONIOENCODING の差を防ぐ
+        self.env["PYTHONIOENCODING"] = "utf-8"
         # init は作った記録を一覧に足すので、利用者の一覧（~/.config/tsuzuri）を書き換えないよう一時フォルダへ向ける
         self.env["TSUZURI_REGISTRY"] = str(self.directory / "records.json")
         self.cli("init", self.document)
@@ -53,7 +66,7 @@ class TsuzuriTests(unittest.TestCase):
     def cli(self, *arguments, input=None, code=0):
         """実際のプロセスで終了コードとトレースバックの有無を検証する。"""
         result = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)],
-                                input=input, capture_output=True, text=True, env=self.env)
+                                input=input, capture_output=True, encoding="utf-8", env=self.env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         if code == 2:
@@ -732,10 +745,10 @@ class TsuzuriTests(unittest.TestCase):
                 self.cli("unpack", case, "--dir", target, code=2)
                 self.assertEqual(sorted(os.listdir(target)), [])
         # 記録の名前に、壊れたリンク（リンク先が無い）が置いてあっても書かない
-        os.symlink(self.directory / "どこか", target / "a.md.tsuzuri")
-        good = self._tsz("good.tsz", [("a.md.tsuzuri/order.json", order), ("a.md", "本文")])
-        self.cli("unpack", good, "--dir", target, code=2)
-        self.assertFalse((self.directory / "どこか").exists())
+        if _try_symlink(target / "a.md.tsuzuri", self.directory / "どこか"):
+            good = self._tsz("good.tsz", [("a.md.tsuzuri/order.json", order), ("a.md", "本文")])
+            self.cli("unpack", good, "--dir", target, code=2)
+            self.assertFalse((self.directory / "どこか").exists())
 
     def test_unpack_marks_received_and_pack_hides_local_path(self):
         """渡す order.json の文書の場所は名前だけにし、受け取った記録は展開先の場所と received の印を持ち、手本に混ざらない。"""
@@ -757,10 +770,10 @@ class TsuzuriTests(unittest.TestCase):
         secret = self.directory / "secret.txt"
         secret.write_text("秘密", encoding="utf-8")
         self.document.unlink()
-        os.symlink(secret, self.document)
-        self.cli("pack", self.root, "--out", packed)
-        with zipfile.ZipFile(packed) as archive:
-            self.assertNotIn("文章.md", archive.namelist())
+        if _try_symlink(self.document, secret):
+            self.cli("pack", self.root, "--out", packed)
+            with zipfile.ZipFile(packed) as archive:
+                self.assertNotIn("文章.md", archive.namelist())
 
     def test_check_counts_human_sentences_without_inferred_memo(self):
         """推測の執筆意図より前の人の文は、誤りにせず数を知らせる。"""
@@ -979,7 +992,7 @@ class TsuzuriTests(unittest.TestCase):
         self.assertEqual(ignore.read_text(encoding="utf-8"), "existing\n*.tsuzuri/\n")
         self.assertFalse((child / ".gitignore").exists())
         ignored = subprocess.run(["git", "-C", str(self.directory), "check-ignore", str(document) + ".tsuzuri/order.json"],
-                                 capture_output=True, text=True, env=self.env)
+                                 capture_output=True, encoding="utf-8", errors="replace", env=self.env)
         self.assertEqual(ignored.returncode, 0, ignored.stderr)
 
     def test_invalid_placement_leaves_no_new_memo(self):
@@ -1325,6 +1338,53 @@ class TsuzuriTests(unittest.TestCase):
         self.assertEqual(list(tsuzuri._paragraph_starts(self.root, self.load("order.json")).values()),
                          [False, True, False, False, True])
 
+    def show_sids(self, *arguments, code=0):
+        """show の出力から並び順の ID だけを抽出する。"""
+        result = self.cli("show", self.root, *arguments, code=code)
+        return [json.loads(line)["sid"] for line in result.stdout.splitlines()]
+
+    def test_show_last_returns_only_tail_sentences(self):
+        """--last N は末尾 N 文だけを返し、省くと全件を返す。"""
+        sids = [self.sentence(text)[0] for text in ("一。", "二。", "三。")]
+        self.assertEqual(self.show_sids(), sids)
+        self.assertEqual(self.show_sids("--last", "2"), sids[1:])
+
+    def test_show_last_keeps_blocks_between_and_after_sentences(self):
+        """文基準で数え、範囲に挟まるブロックと末尾のブロックを含め、それより前は省く。"""
+        first, _ = self.sentence("一。")
+        heading1, _ = self.block({"kind": "heading", "level": 2}, "見出し1")
+        heading2, _ = self.block({"kind": "heading", "level": 3}, "見出し2")
+        second, _ = self.sentence("二。")
+        code, _ = self.block({"kind": "code", "lang": "python"}, "x = 1")
+        third, _ = self.sentence("三。")
+        tail1, _ = self.block({"kind": "quote"})
+        tail2, _ = self.block({"kind": "quote"})
+        # 末尾2文は二と三。二の前にあるブロック（見出し2つ）と一は範囲の外
+        self.assertEqual(self.show_sids("--last", "2"), [second, code, third, tail1, tail2])
+        self.assertEqual(self.show_sids("--last", "3"), [first, heading1, heading2, second, code, third, tail1, tail2])
+
+    def test_show_last_larger_than_sentence_count_returns_all(self):
+        """文の総数を超える --last でも全件を返す。"""
+        sids = [self.sentence(text)[0] for text in ("一。", "二。")]
+        self.assertEqual(self.show_sids("--last", "10"), sids)
+
+    def test_show_last_on_empty_record_is_empty(self):
+        """文もブロックも無い記録は、--last を渡しても空の出力で成功する。"""
+        self.assertEqual(self.cli("show", self.root, "--last", "3").stdout, "")
+
+    def test_show_last_on_blocks_only_returns_all_blocks(self):
+        """文が無くブロックだけの記録は、--last を渡しても全件を返す。"""
+        blocks = [self.block({"kind": "heading", "level": 2}, text)[0] for text in ("見出し1", "見出し2")]
+        self.assertEqual(self.show_sids("--last", "1"), blocks)
+
+    def test_show_last_rejects_zero_and_negative(self):
+        """0 と負数は seq[-0:] の全件出力を避けるため終了コード 2 で拒む。"""
+        self.sentence("一。")
+        for value in ("0", "-1"):
+            result = self.cli("show", self.root, "--last", value, code=2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("--last", result.stderr)
+
     def test_comments_can_point_to_blocks(self):
         """ブロックの旧版へのコメントも現在の本文を伴って読める。"""
         self.block({"kind": "heading", "level": 2}, "元の見出し")
@@ -1391,7 +1451,9 @@ class TsuzuriTests(unittest.TestCase):
 
         with patch.object(tsuzuri.os, "fsync", side_effect=sync), patch.object(tsuzuri.os, "replace", side_effect=move):
             tsuzuri._atomic_write(target, "確定する内容")
-        self.assertEqual(events, ["fsync", "replace", "fsync"])
+        # Windows はディレクトリを同期できないため、_atomic_write は親ディレクトリの fsync を省く
+        expected = ["fsync", "replace"] if os.name == "nt" else ["fsync", "replace", "fsync"]
+        self.assertEqual(events, expected)
         self.assertEqual(list(self.directory.glob(".tmp-*")), [])
 
     def test_atomic_write_failure_preserves_old_file(self):
@@ -1592,7 +1654,7 @@ getattr(cli, sys.argv[2])(sys.argv[3])
                 with tsuzuri._registry_lock():
                     for operation, path in operations:
                         process = subprocess.Popen([sys.executable, "-c", worker, str(SCRIPT), operation, path],
-                                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
                         processes.append(process)
                         self.addCleanup(lambda p=process: p.poll() is None and p.kill())
                         self.assertEqual(process.stdout.readline().strip(), "ready")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tsuzuri の記録フォルダを読み、閲覧アプリを 127.0.0.1 で配るサーバー。
 
-使い方: python3 app/server.py [<文書の名前>.tsuzuri] [--port 8770] [--image-root <dir>]（記録を省くと、ライブラリから始まる）
+使い方: python3 app/server.py [<文書の名前>.tsuzuri] [--port 8770] [--image-root <dir>] [--offline]（記録を省くと、ライブラリから始まる）
 
 記録の読み方はスキルのスクリプト（skills/tsuzuri/scripts/tsuzuri.py）の関数をそのまま使い、
 読み方を2つに持たない。アプリが書くのは comments/ だけ（ADR-0001 の「書き手を分ける」）。
@@ -35,6 +35,16 @@ sys.path.insert(0, str(HERE.parent / "skills" / "tsuzuri" / "scripts"))
 import tsuzuri as T  # noqa: E402  スキルのスクリプトを読み方の正本として使う
 
 WEB = HERE / "web"
+# 本文書体の @import を index.html に直書きせず /fonts.css として配るのは、オフラインや社内網で
+# 外部へ出られない環境でも、サーバー側の切り替えだけで index.html を変えずに外部通信を止められるようにするため。
+# 取りに行くのは実際に使う IBM Plex Sans JP だけ（明朝や UD ゴシックは端末にある書体を使うため取らない）
+EXTERNAL_FONTS_CSS = '@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+JP:wght@400;500;600;700&display=swap");\n'
+# 空にせず中身のある CSS を返すのは、404 だと画面の読み込み記録にエラーが残るため
+OFFLINE_FONTS_CSS = "/* system fonts */\n"
+# 画面が自分の出どころの資源だけを読む既定の CSP。外部書体を許すときだけ Google Fonts の2か所を追加する
+CSP_BASE = "default-src 'self'; style-src 'self' 'unsafe-inline'{style}; font-src 'self'{font}; img-src 'self' data:; script-src 'self'"
+CSP_EXTERNAL_FONTS = CSP_BASE.format(style=" https://fonts.googleapis.com", font=" https://fonts.gstatic.com")
+CSP_OFFLINE = CSP_BASE.format(style="", font="")
 # 配る静的ファイルの保存先。ここ以外は配らない（パスの外へ出る指定を止めるため）
 STATIC_ROOTS = {"/web/": WEB, "/icons/": HERE / "icons", "/brand/": HERE.parent / "assets" / "brand" / "logo"}
 # 書込の宛先に使える働きの項目。画面の「違う」から来る名前だけを受け付ける
@@ -273,6 +283,8 @@ class Handler(BaseHTTPRequestHandler):
     root: Path | None = None
     # --image-root で明示した画像の許可範囲。None なら git のルートか文書のフォルダから決める（_image_boundary）
     image_root: Path | None = None
+    # False なら Google Fonts へ出ず、システムフォントだけで表示する（--offline か TSUZURI_OFFLINE）
+    external_fonts: bool = True
 
     def log_message(self, format, *args):  # 要求ごとの記録は出さない（端末を静かに保つ）
         pass
@@ -286,8 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         # 他サイトの <img> や <script> から /api/image などを読み込ませない。応答の成否の差で画像の存在を探られるのを防ぐ
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        # 画面は自分の出どころの資源だけを読む（数式フォントも同梱の 'self' から読む）。本文書体だけ Google Fonts から読む
-        self.send_header("Content-Security-Policy", csp or "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; script-src 'self'")
+        # 画面は自分の出どころの資源だけを読む（数式フォントも同梱の 'self' から読む）。本文書体だけ Google Fonts から読み、
+        # オフライン時はその許可も出さず、外部へ出る道を CSP の側でも塞ぐ
+        self.send_header("Content-Security-Policy", csp or (CSP_EXTERNAL_FONTS if self.external_fonts else CSP_OFFLINE))
         self.end_headers()
         self.wfile.write(data)
 
@@ -315,6 +328,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._file(WEB / "index.html")
         if path == "/tokens.css":
             return self._file(HERE / "tokens.css")
+        if path == "/fonts.css":
+            css = EXTERNAL_FONTS_CSS if self.external_fonts else OFFLINE_FONTS_CSS
+            return self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
         # アプリとして入れるための manifest と service worker。worker は置いた場所より上を受け持てないため、根から配る
         if path == "/manifest.webmanifest":
             return self._send(200, (WEB / "manifest.webmanifest").read_bytes(), "application/manifest+json; charset=utf-8")
@@ -672,16 +688,20 @@ def document_image(root, src, image_root=None):
         _IMAGE_READS.release()
 
 
-def app_version():
-    """画面のファイル（web・icons・tokens.css）の版。名前・大きさ・更新時刻から作り、どれかが変わると変わる。
+def app_version(external_fonts=None):
+    """画面のファイル（web・icons・tokens.css）と書体の読み方を表す識別子。名前・大きさ・更新時刻から作り、どれかが変わると変わる。
 
     開いたままの画面（とくに PWA の窓）が、アプリの更新を知って読み込み直すために使う。
+    書体の読み方（オンライン／オフライン）も混ぜるのは、モードを変えて再起動しても静的ファイルは同じで、
+    混ぜないと開いたままの画面が /fonts.css の変化に気づけないため。
     """
+    flag = Handler.external_fonts if external_fonts is None else external_fonts
     files = sorted(p for base in (WEB, HERE / "icons") for p in base.rglob("*") if p.is_file()) + [HERE / "tokens.css"]
     digest = hashlib.sha1()
     for p in files:
         info = p.stat()
         digest.update(f"{p.relative_to(HERE)}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
+    digest.update(f"external_fonts={int(bool(flag))}\n".encode())
     return digest.hexdigest()[:12]
 
 
@@ -757,14 +777,34 @@ def first_run_sample():
     return open_record(str(root))
 
 
-def main(argv=None):
-    """記録フォルダを確認してから、閲覧アプリを配る。"""
+def _env_offline(environ=None):
+    """環境変数 TSUZURI_OFFLINE が「オフライン」を指すか。空・未設定・0・false などは指さない。"""
+    raw = (os.environ if environ is None else environ).get("TSUZURI_OFFLINE", "")
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized not in ("", "0", "false", "no", "off"):
+        print(f"警告: TSUZURI_OFFLINE の値 {raw!r} を解釈できないため、オンラインとして起動します", file=sys.stderr)
+    return False
+
+
+def build_parser():
+    """コマンドラインの引数の定義。試験で受理する引数を検証できるよう、main から分けている。"""
     # 略称を許すと、将来の引数の追加で既存の呼び出しが別の意味になるため
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("record", nargs="?", help="記録フォルダ（<文書の名前>.tsuzuri）。省くと、ライブラリから始まる")
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--image-root", help="文書が ../ で指せる画像の範囲にするフォルダ。省くと git のルート（無ければ文書のフォルダ）。受け取った記録には効かない")
+    parser.add_argument("--offline", action="store_true", help="Google Fonts を読み込まず、システムフォントだけで表示する（環境変数 TSUZURI_OFFLINE=1 でも同じ）")
+    return parser
+
+
+def main(argv=None):
+    """記録フォルダを確認してから、閲覧アプリを配る。"""
+    parser = build_parser()
     args = parser.parse_args(argv)
+    # --offline と TSUZURI_OFFLINE のどちらかが指定されていればオフラインにする
+    Handler.external_fonts = not (args.offline or _env_offline())
     if args.image_root is not None:
         image_root = Path(args.image_root).expanduser().resolve()
         if not image_root.is_dir():
@@ -777,7 +817,8 @@ def main(argv=None):
     else:
         Handler.root = first_run_sample()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"http://127.0.0.1:{args.port}/  （{Handler.root or 'ライブラリから'}）")
+    mode = "" if Handler.external_fonts else "・オフライン"
+    print(f"http://127.0.0.1:{args.port}/  （{Handler.root or 'ライブラリから'}{mode}）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

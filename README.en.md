@@ -103,7 +103,7 @@ python3 tsuzuri/app/server.py
 ```
 
 Open the address it prints in your browser; on first launch, the app opens a quick start guide in Japanese, itself written with tsuzuri.
-To open a record folder (the `<file name>.tsuzuri` folder described in "Where the record is kept, and git") that is not in your library, pass it, as in `python3 tsuzuri/app/server.py <file name>.tsuzuri`; `--port` changes the port (8770 by default), and `--image-root` sets the allowed root directory for relative images (the git repository root by default).
+To open a record folder (the `<file name>.tsuzuri` folder described in "Where the record is kept, and git") that is not in your library, pass it, as in `python3 tsuzuri/app/server.py <file name>.tsuzuri`; `--port` changes the port (8770 by default), `--image-root` sets the allowed root directory for relative images (the git repository root by default), and `--offline` (or `TSUZURI_OFFLINE=1`) skips Google Fonts, falls back to system fonts for body text (math uses the bundled KaTeX fonts), and drops external font hosts from the CSP (reload any already-open tab after switching modes).
 
 To try it on your own text, tell your AI coding agent what you want to write and for whom, and ask it to write with tsuzuri; the result appears in the app's library (ライブラリ, the 0 key).
 

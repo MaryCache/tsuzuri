@@ -60,8 +60,8 @@ HUMAN = ("書く時間は、金曜の最後の十五分に決めてしまえば�
 
 def run(*args):
     """スキルのスクリプトを呼び、標準出力を返す。失敗したら止める。"""
-    result = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
-                            env={**os.environ, "TSUZURI_NO_GITIGNORE": "1",
+    result = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8", "TSUZURI_NO_GITIGNORE": "1",
                                  "TSUZURI_REGISTRY": str(Path(args[1]).parent / "records.json")})
     if result.returncode != 0:
         sys.exit(f"失敗: {' '.join(args)}\n{result.stderr}")

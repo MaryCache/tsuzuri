@@ -23,6 +23,17 @@ import server  # noqa: E402
 SAMPLE = APP / "sample" / "構想.md.tsuzuri"
 
 
+def _try_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> bool:
+    """シンボリックリンクを作成する。Windows で特権不足（WinError 1314）のときだけ False を返す。"""
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            return False
+        raise
+    return True
+
+
 class _HttpConnection:
     """ソケットの代わりに、HTTP要求と応答のバイト列を保持する。"""
 
@@ -64,7 +75,7 @@ def request_url(request, *, forbid_body_read=False):
 
 class ServerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.root = self.tmp / "構想.md.tsuzuri"
         shutil.copytree(SAMPLE, self.root)
 
@@ -296,8 +307,9 @@ class HttpTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp())
-        cls.env = patch.dict(os.environ, {"HOME": str(cls.tmp), "TSUZURI_REGISTRY": str(cls.tmp / "records.json")})
+        cls.tmp = Path(tempfile.mkdtemp()).resolve()
+        cls.env = patch.dict(os.environ, {"HOME": str(cls.tmp), "USERPROFILE": str(cls.tmp),
+                                          "TSUZURI_REGISTRY": str(cls.tmp / "records.json")})
         cls.env.start()
         root = cls.tmp / "構想.md.tsuzuri"
         shutil.copytree(SAMPLE, root)
@@ -498,11 +510,12 @@ class HttpTest(unittest.TestCase):
         (outside / "o.png").write_bytes(png)
         link = self.tmp / "link.png"
         if not link.exists():
-            link.symlink_to(outside / "o.png")
+            _try_symlink(link, outside / "o.png")
         (self.tmp / "dir-link").unlink(missing_ok=True)
-        (self.tmp / "dir-link").symlink_to(outside, target_is_directory=True)
-        (self.tmp / "fifo.png").unlink(missing_ok=True)
-        os.mkfifo(self.tmp / "fifo.png")   # 名前付きパイプを開いても待たずに断る
+        _try_symlink(self.tmp / "dir-link", outside, target_is_directory=True)
+        if hasattr(os, "mkfifo"):
+            (self.tmp / "fifo.png").unlink(missing_ok=True)
+            os.mkfifo(self.tmp / "fifo.png")   # 名前付きパイプを開いても待たずに断る
         (self.tmp / "big.png").write_bytes(png + b"\0" * 64)
         self.addCleanup(setattr, server, "MAX_IMAGE", server.MAX_IMAGE)
         server.MAX_IMAGE = 40
@@ -559,8 +572,8 @@ class HttpTest(unittest.TestCase):
         outside = work / "outside-dir"
         outside.mkdir()
         (outside / "o.png").write_bytes(self.PNG)
-        (repo / "docs" / "images" / "link-to-outside.png").symlink_to(work / "outside.png")
-        (repo / "docs" / "images" / "linkdir").symlink_to(outside, target_is_directory=True)
+        _try_symlink(repo / "docs" / "images" / "link-to-outside.png", work / "outside.png")
+        _try_symlink(repo / "docs" / "images" / "linkdir", outside, target_is_directory=True)
         return work, repo, root
 
     def test_image_parent_path_is_served_inside_the_git_root(self):
@@ -670,7 +683,7 @@ class HttpTest(unittest.TestCase):
         (home / "project").mkdir()
         xdg = home / "xdg-config"
         xdg.mkdir()
-        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}):
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(xdg)}):
             for broad in (Path("/"), home, home.parent, home / ".config", xdg):
                 with self.subTest(broad=str(broad)):
                     self.assertTrue(server._too_broad(broad))
@@ -691,7 +704,7 @@ class HttpTest(unittest.TestCase):
         (home / ".config" / "secret.png").write_bytes(self.PNG)
         (home.parent / ".git").mkdir(exist_ok=True)
         self.addCleanup(shutil.rmtree, home.parent / ".git", ignore_errors=True)
-        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": ""}):
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": ""}):
             self.assertEqual(server._image_boundary(root), root.parent.resolve())
             self.assertEqual(server._image_boundary(root, home / ".config"), root.parent.resolve())
             for mode, dir_fd in self._modes():
@@ -737,16 +750,96 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self._status(self.base + "/"), 200)
         self.assertEqual(self._status(self.base + "/api/doc"), 200)
 
+    def _page(self, path):
+        """応答の本文・Content-Type・CSP を返す。"""
+        with request_url(self.base + path) as response:
+            return response.status, response.headers["Content-Type"], response.headers["Content-Security-Policy"], response.read().decode("utf-8")
+
+    def test_fonts_css_is_external_by_default(self):
+        """既定では本文書体を Google Fonts から読み、index.html には外部の URL を直書きしない。"""
+        self.assertTrue(server.Handler.external_fonts)
+        status, _, csp, html = self._page("/")
+        self.assertEqual(status, 200)
+        self.assertIn('href="/fonts.css"', html)
+        self.assertNotIn("fonts.googleapis.com", html)
+        status, kind, csp, css = self._page("/fonts.css")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", kind)
+        self.assertIn("IBM+Plex+Sans+JP", css)
+        self.assertNotIn("Shippori", css)
+        self.assertNotIn("BIZ", css)
+        self.assertIn("https://fonts.googleapis.com", csp)
+        self.assertIn("https://fonts.gstatic.com", csp)
+
+    def test_offline_serves_system_fonts_and_closes_csp(self):
+        """オフラインでは外部へ出る参照を CSS からも CSP からも外し、自分の出どころの書体だけを許す。"""
+        with patch.object(server.Handler, "external_fonts", False):
+            for path in ("/", "/fonts.css"):
+                with self.subTest(path=path):
+                    _, _, csp, _ = self._page(path)
+                    self.assertNotIn("fonts.googleapis.com", csp)
+                    self.assertNotIn("fonts.gstatic.com", csp)
+                    self.assertIn("font-src 'self'", csp)
+            status, kind, _, css = self._page("/fonts.css")
+            self.assertEqual(status, 200)
+            self.assertIn("text/css", kind)
+            self.assertNotIn("fonts.googleapis.com", css)
+            self.assertNotIn("http", css)
+
+    def test_app_version_differs_between_online_and_offline(self):
+        """モードを切り替えて再起動すると、開いたままの画面が更新に気づけるよう app_version の値が変わる。"""
+        self.assertNotEqual(server.app_version(external_fonts=True), server.app_version(external_fonts=False))
+        with patch.object(server.Handler, "external_fonts", False):
+            self.assertEqual(server.app_version(), server.app_version(external_fonts=False))
+
+
+class OfflineOptionTest(unittest.TestCase):
+    """オフラインの指定（環境変数とコマンドライン）の読み方。"""
+
+    def test_env_offline_accepts_only_truthy_words(self):
+        for value in (None, "", "0", "false", "no", "off", " "):
+            with self.subTest(value=value):
+                self.assertFalse(server._env_offline({} if value is None else {"TSUZURI_OFFLINE": value}))
+        for value in ("1", "true", "TRUE", "yes", "on", " 1 "):
+            with self.subTest(value=value):
+                self.assertTrue(server._env_offline({"TSUZURI_OFFLINE": value}))
+
+    def test_env_offline_reads_the_process_environment_by_default(self):
+        with patch.dict(os.environ, {"TSUZURI_OFFLINE": "1"}):
+            self.assertTrue(server._env_offline())
+        with patch.dict(os.environ, {"TSUZURI_OFFLINE": "0"}):
+            self.assertFalse(server._env_offline())
+
+    def test_parser_accepts_offline_flag(self):
+        parser = server.build_parser()
+        self.assertTrue(parser.parse_args(["--offline"]).offline)
+        self.assertFalse(parser.parse_args([]).offline)
+
+    def test_main_sets_font_mode_from_flag_and_environment(self):
+        """--offline は環境変数に関わらずオフラインにし、指定が無ければ環境変数に従う。"""
+        cases = [([], {}, True), ([], {"TSUZURI_OFFLINE": "1"}, False),
+                 (["--offline"], {}, False), (["--offline"], {"TSUZURI_OFFLINE": "0"}, False)]
+        for argv, env, expected in cases:
+            with self.subTest(argv=argv, env=env), \
+                    patch.dict(os.environ, {"TSUZURI_OFFLINE": ""} | env), \
+                    patch.object(server.Handler, "external_fonts", True), patch.object(server.Handler, "root", None), \
+                    patch.object(server, "first_run_sample", return_value=None), \
+                    patch.object(server, "ThreadingHTTPServer") as http_server, patch("builtins.print"):
+                http_server.return_value.serve_forever.side_effect = KeyboardInterrupt
+                self.assertEqual(server.main(argv), 0)
+                self.assertEqual(server.Handler.external_fonts, expected)
+
 
 class RecordsTest(unittest.TestCase):
     """ライブラリの一覧と、開く記録の切り替え（AI 経由でしか開けないと不便なため）。"""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.root = self.tmp / "構想.md.tsuzuri"
         shutil.copytree(SAMPLE, self.root)
         # 利用者の一覧（~/.config/tsuzuri）を書き換えないよう、一覧を一時フォルダへ向ける
-        env = patch.dict("os.environ", {"HOME": str(self.tmp), "TSUZURI_REGISTRY": str(self.tmp / "records.json")})
+        env = patch.dict("os.environ", {"HOME": str(self.tmp), "USERPROFILE": str(self.tmp),
+                                        "TSUZURI_REGISTRY": str(self.tmp / "records.json")})
         env.start()
         self.addCleanup(env.stop)
         previous = server.Handler.root

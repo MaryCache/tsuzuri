@@ -50,8 +50,8 @@
   --focus: var(--sw-rust-1);
 
   /* 書体。本文は明朝、操作と札はゴシック。2つまで */
-  --font-body: "Shippori Mincho", serif;
-  --font-ui: "BIZ UDPGothic", sans-serif;
+  --font-body: "Shippori Mincho", "Hiragino Mincho ProN", "Yu Mincho", "YuMincho", "BIZ UDPMincho", "Noto Serif CJK JP", "Noto Serif JP", serif;
+  --font-ui: "BIZ UDPGothic", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP", sans-serif;
   --font-mono: ui-monospace, monospace;
 
   /* 字の大きさの段。らくがきの 12・13・14・15・16・17・21 の7種を4段に寄せた */
